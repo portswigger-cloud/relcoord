@@ -236,7 +236,7 @@ can name another one, for a repository whose namespace is not its name:
 ```toml
 [[role]]
 name = "auth-org-hub"
-audience = "relcoord.platform-prod.portswigger.io"
+audience = "relcoord.fe-prod.portswigger.io"
 issuer = "https://token.actions.githubusercontent.com"
 claims = { repository = "example/auth-org-hub", ref = "refs/heads/main" }
 outputs = ["fe-dev", "fe-prod"]
