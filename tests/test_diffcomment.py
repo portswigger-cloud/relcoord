@@ -156,6 +156,11 @@ def _fake_git(
         change, "tempfile", type("T", (), {"mkdtemp": lambda prefix: str(tmp_path)})
     )
     monkeypatch.setattr(change, "_checkout_rebased_commit", fake_checkout_commit)
+    # The fake checkout is no git repository, so it has no default branch to take
+    # plugins from; tests/test_default_branch.py covers that against real ones.
+    monkeypatch.setattr(
+        change, "_use_default_branch_plugins", lambda source, checkout, config: None
+    )
     monkeypatch.setattr(change, "_clone_repository", fake_clone_repository)
     monkeypatch.setattr(change, "generate", fake_generate)
     monkeypatch.setattr(change, "_head_commit", lambda repo_path: "feedface")

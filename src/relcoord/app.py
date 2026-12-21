@@ -19,11 +19,19 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from relcoord.auth import AuthError, TokenValidator, extract_bearer_token
+from relcoord.auth import (
+    ENDPOINT_CHANGE,
+    ENDPOINT_DIFFCOMMENT,
+    ENDPOINT_IMAGE_VERSIONS,
+    AuthError,
+    TokenValidator,
+    extract_bearer_token,
+)
 from relcoord.change import (
     ChangeProcessingError,
     ChangeProgress,
     CommentPostError,
+    CommitNotOnDefaultBranchError,
     CredentialError,
     DeployConfigError,
     GitTransportError,
@@ -56,6 +64,11 @@ from relcoord.tracing import mark_error, set_attributes, span
 logger = logging.getLogger(__name__)
 
 EVENT_STREAM_MEDIA_TYPE = "text/event-stream"
+
+# The one ref a change may be requested from, by a token that names its ref.
+# GitHub Actions tokens do; a token for any other ref (a pull request, another
+# branch, a tag) may not deploy, whatever its role.
+CHANGE_REF = "refs/heads/main"
 
 # Idle event streams need traffic often enough that proxies between relcoord and
 # the client do not treat a long running step (a clone, a rollout) as a dead
@@ -198,7 +211,10 @@ def create_app(
 ) -> Starlette:
     service = ImageVersionService(store=store)
 
-    def _require_auth(request: Request) -> tuple[Response | None, object | None]:
+    def _require_auth(
+        request: Request, endpoint: str
+    ) -> tuple[Response | None, object | None]:
+        """Authenticate the request, and check its role may call ``endpoint``."""
         try:
             header = request.headers.get("authorization")
             with span("authenticate"):
@@ -213,6 +229,24 @@ def create_app(
             )
             return (
                 _json_error(status_code=401, error="unauthorized", message=str(exc)),
+                None,
+            )
+        if not _principal_allows_endpoint(principal, endpoint):
+            mark_error("endpoint_not_allowed")
+            logger.warning(
+                "Rejected request %s %s: role %s is not permitted to call %s",
+                request.method,
+                request.url.path,
+                _principal_role(principal),
+                endpoint,
+            )
+            return (
+                _json_error(
+                    status_code=403,
+                    error="endpoint_not_allowed",
+                    message=f"the authenticated role is not permitted to call "
+                    f"{request.url.path}",
+                ),
                 None,
             )
         return None, principal
@@ -240,7 +274,7 @@ def create_app(
         return JSONResponse({"status": "ok", "checks": {"database": "ok"}})
 
     async def register_image_version(request: Request) -> Response:
-        unauthorized, _principal = _require_auth(request)
+        unauthorized, _principal = _require_auth(request, ENDPOINT_IMAGE_VERSIONS)
         if unauthorized is not None:
             return unauthorized
         try:
@@ -340,9 +374,20 @@ def create_app(
         )
 
     async def change(request: Request) -> Response:
-        unauthorized, principal = _require_auth(request)
+        unauthorized, principal = _require_auth(request, ENDPOINT_CHANGE)
         if unauthorized is not None:
             return unauthorized
+        ref_refusal = _change_ref_refusal(principal)
+        if ref_refusal is not None:
+            mark_error("ref_not_allowed")
+            logger.warning(
+                "Rejected change from role %s: %s",
+                _principal_role(principal),
+                ref_refusal,
+            )
+            return _json_error(
+                status_code=403, error="ref_not_allowed", message=ref_refusal
+            )
         # Everything that can be rejected outright happens before any manifest
         # work starts, so a streaming response only ever has to report failures
         # that the change processor itself raises.
@@ -414,7 +459,7 @@ def create_app(
         return JSONResponse(_change_completion(plan, result), status_code=202)
 
     async def diffcomment(request: Request) -> Response:
-        unauthorized, principal = _require_auth(request)
+        unauthorized, principal = _require_auth(request, ENDPOINT_DIFFCOMMENT)
         if unauthorized is not None:
             return unauthorized
         if diff_processor is None:
@@ -659,6 +704,51 @@ def _change_config_path(payload: dict[str, Any]) -> str:
             message="config_path must be a relative path within the repository",
         )
     return value
+
+
+def _principal_allows_endpoint(principal: object, endpoint: str) -> bool:
+    """Whether the authenticated role may call ``endpoint``.
+
+    A None principal means authentication is disabled (NoopTokenValidator), and
+    a role that lists no endpoints may call every one, as every role could
+    before allowed-endpoints existed; both are allowed. A principal whose
+    endpoints are anything but a list of names is refused.
+    """
+    if principal is None:
+        return True
+    endpoints = getattr(principal, "endpoints", None)
+    if endpoints is None:
+        return True
+    if not isinstance(endpoints, tuple | list | frozenset | set):
+        return False
+    return endpoint in endpoints
+
+
+def _principal_role(principal: object) -> str:
+    """The authenticated role's name, for a log line."""
+    role = getattr(principal, "role", None)
+    return repr(role) if isinstance(role, str) else "(none)"
+
+
+def _change_ref_refusal(principal: object) -> str | None:
+    """Why the token's ``ref`` claim may not request a change, None if it may.
+
+    A token that says which ref it was minted for must say :data:`CHANGE_REF`,
+    so a workflow run for a pull request, another branch or a tag cannot deploy
+    even under a role that does not pin ``ref`` itself. A token without the
+    claim, such as a Kubernetes service account's, is left to its role and to
+    the change's own check that the commit is on the default branch.
+    """
+    claims = getattr(principal, "claims", None)
+    if not isinstance(claims, dict) or "ref" not in claims:
+        return None
+    ref = claims["ref"]
+    if ref == CHANGE_REF:
+        return None
+    return (
+        f"a change may only be requested by a token issued for {CHANGE_REF}; "
+        f"this token was issued for {ref!r}"
+    )
 
 
 def _principal_allows_system(principal: object) -> bool:
@@ -1011,6 +1101,11 @@ def _report_processing_failure(
     if isinstance(exc, DeployConfigError):
         _log_bad_request(request, error="invalid_deploy_config", message=str(exc))
         return 400, "invalid_deploy_config", str(exc)
+    if isinstance(exc, CommitNotOnDefaultBranchError):
+        logger.warning(
+            "Refused %s for repo %s at commit %s: %s", action, repo, commit, exc
+        )
+        return 403, "commit_not_on_default_branch", str(exc)
     if isinstance(exc, CommentPostError):
         logger.warning(
             "Failed to post a manifest diff comment for repo %s at commit %s: %s",

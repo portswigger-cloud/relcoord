@@ -182,6 +182,12 @@ jwks-uri = "https://kubernetes.default.svc/openid/v1/jwks"
 # namespaces and cluster-scoped directories. Defaults to false.
 allow_system = false
 
+# List the authenticated endpoints this role may call: any of "image-versions",
+# "change" and "diffcomment". A role that leaves it out may call every one,
+# which is deprecated and logged at startup. A pull request role needs only
+# ["diffcomment"].
+allowed-endpoints = ["image-versions", "change"]
+
 # Set namespace to generate a change from this role into that namespace rather
 # than the one named after its config repository.
 # namespace = "auth"

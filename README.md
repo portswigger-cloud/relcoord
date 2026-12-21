@@ -17,6 +17,62 @@ tls_key_path = "/etc/relcoord/tls.key"
 Prefer this over HTTP/1.1 where you can: HTTP/1.1 request framing is open to
 desync attacks, which HTTP/2 avoids. See <https://http1mustdie.com>.
 
+## Authentication and roles
+
+`/v1/image-versions`, `/v1/change` and `/v1/diffcomment` need a bearer token that
+validates against a configured `[[role]]`: its issuer's signing keys, its
+`audience`, and every claim its `claims` table names. The first role that
+matches is the caller's. `/healthz` and `/v1/images/latest` are not
+authenticated.
+
+### Restricting a role to endpoints
+
+A role says which of the authenticated endpoints it may call with
+`allowed-endpoints`, naming any of `image-versions`, `change` and `diffcomment`:
+
+```toml
+[[role]]
+name = "system-pr"
+audience = "relcoord.fe-prod.portswigger.io"
+issuer = "https://token.actions.githubusercontent.com"
+claims = { repository = "example/system", sub = "repo:example/system:pull_request" }
+allow-system = true
+allowed-endpoints = ["diffcomment"]
+```
+
+A request to any other endpoint is refused with `endpoint_not_allowed` (403)
+before its body is read. A role for pull request workflows needs only
+`diffcomment`: with it, `allow-system` lets the role ask for a system-mode diff
+and nothing more, because a diff pushes nothing.
+
+A role without `allowed-endpoints` may call every authenticated endpoint, as
+every role could before the key existed. That is kept so the key can be rolled
+out role by role, and relcoord logs a deprecation warning for each such role at
+startup: set it on every role. An endpoint name relcoord does not know, a name
+listed twice and an empty list are startup errors, so a typo cannot quietly
+change what a role may do.
+
+### What a change may deploy
+
+`/v1/change` pushes to the manifests repositories, so whatever the role, it
+deploys only merged config:
+
+- A token that carries a `ref` claim, as every GitHub Actions token does, must
+  have been issued for `refs/heads/main`. One issued for a pull request, another
+  branch or a tag is refused with `ref_not_allowed` (403). A token without the
+  claim, such as a Kubernetes service account's, is left to its role. A role's
+  `claims` should still pin `ref`, so that a token for another ref does not
+  match it at all.
+- The commit must be the tip of the config repository's default branch or one
+  of its ancestors. relcoord resolves it in its clone and walks the default
+  branch's history for it, before anything is checked out or generated. Any
+  other commit is refused with `commit_not_on_default_branch` (403, or an
+  `error` event carrying it when the response is streamed).
+
+`/v1/diffcomment` checks neither: a diff exists to preview commits that have not
+merged yet, and it pushes nothing. What a diff may run is covered under
+"Plugins".
+
 ## Manifest diff comments
 
 `POST /v1/diffcomment` reports what a config commit *would* do to the manifests
@@ -105,7 +161,8 @@ summarizes those repeated metadata-only changes instead of showing them. `diffs[
 points a reader who needs the part it left out.
 
 `Accept: text/event-stream` works here too, with the same event shapes as
-`/v1/change` and phases `source-checkout`, `deploy-config`, `system-checkout`,
+`/v1/change` and phases `source-checkout`, `deploy-config`,
+`default-branch-plugins`, `system-checkout`,
 `manifests-checkout`, `generate`, `generated`, `validate`, `running`,
 `validated`, `validation-failed`, `validation-error`, `no-validation`,
 `raw-iam-kms-refused`, `diff`, `no-changes`, `comment`, `commented` and
@@ -402,8 +459,35 @@ This is a check on GitOps sources, not Kubernetes admission. It does not see
 what a cluster admin applies directly, nor the resources a Composition composes
 from a composite resource, which is how a `KMSPermission` becomes IAM and KMS
 resources by design. Config repositories can also load manifest-builder plugins
-from their own `plugins/` directory, which run inside relcoord, so this keeps
-honest mistakes out rather than containing a repository's own code.
+from their own `plugins/` directory, which run inside relcoord. relcoord runs
+only merged plugins (see "Plugins"), but a repository's merged plugins can still
+do anything relcoord can, so this keeps honest mistakes out rather than
+containing a repository's own code.
+
+
+## Plugins
+
+manifest-builder plugins are Python modules that it imports into relcoord's own
+process, where they run with relcoord's credentials. A generation loads the
+config directory's own `plugins/` (in system mode, the system repository's
+root `plugins/`) and, for a repository that is not generated as system, the
+`plugins/` of `system-repository`'s `main` as well.
+
+A change runs only merged plugins, because it checks out only default-branch
+commits (see "What a change may deploy"). A diff renders a commit that has not
+merged, so it does not run that commit's plugins. Before generating, relcoord
+replaces the config directory's `plugins/` in its checkout with the default
+branch's (or removes it, where the default branch has none), and commits that
+locally so the checkout stays clean for manifest-builder. Everything else the
+commit changes is generated as it stands. `system-repository`'s plugins always
+come from its `main`, for diffs and changes alike.
+
+The trade-off is that a pull request that changes plugins does not see their
+effect in its diff comment. The comment says so in a note above the diff,
+naming the plugins directory and the default-branch commit the plugins came
+from, and a streamed diff reports a `default-branch-plugins` progress event.
+Review a plugin change on its own merits: what it does to the manifests is
+first generated when it merges.
 
 
 ## Progress streaming
@@ -453,7 +537,9 @@ Because the HTTP status is committed before any manifest work begins, a streamed
 response is always `202` and processing failures arrive as a terminal `error`
 event. Everything that can be rejected up front — validation, authentication,
 the `system` role check, and image version registration — still fails with a
-regular status code and JSON body, whatever the client accepts.
+regular status code and JSON body, whatever the client accepts. So do the
+role's endpoint restriction and the token's `ref`, both checked before any work
+starts.
 
 Disconnecting does not cancel a change in progress; the server finishes the work
 and logs the outcome.
