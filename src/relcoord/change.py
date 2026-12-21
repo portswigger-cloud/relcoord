@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import tomllib
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -20,8 +21,14 @@ from urllib.parse import quote
 from dulwich import porcelain
 from dulwich.client import FetchPackResult
 from dulwich.diff_tree import tree_changes
-from dulwich.object_store import iter_tree_contents, tree_lookup_path
+from dulwich.errors import NotTreeError
+from dulwich.object_store import (
+    commit_tree_changes,
+    iter_tree_contents,
+    tree_lookup_path,
+)
 from dulwich.objects import Blob, Commit, ObjectID
+from dulwich.objectspec import AmbiguousShortId, parse_commit
 from dulwich.refs import HEADREF, Ref
 from dulwich.repo import Repo
 from manifest_builder import (
@@ -96,6 +103,14 @@ FULL_DIFF_REFERENCE = "returned in the relcoord response for this request"
 # Subdirectory of the configured system repository holding the plugin modules,
 # matching the layout manifest-builder expects of a config directory.
 PLUGINS_DIRECTORY = "plugins"
+
+# Where a clone records its remote's default branch, which it was cloned from
+# and which neither checking out a commit nor rebasing moves.
+DEFAULT_BRANCH_REF = Ref(b"refs/remotes/origin/HEAD")
+
+# Who commits the default branch's plugins over a diff's checkout. The commit
+# never leaves relcoord: it only keeps the checkout clean for manifest-builder.
+PLUGINS_COMMIT_IDENTITY = b"relcoord <relcoord@localhost>"
 
 # How much of a commit hash a progress message shows, matching what git prints.
 SHORT_COMMIT_LENGTH = 7
@@ -204,6 +219,16 @@ class RawIamKmsError(ChangeProcessingError):
     rollout may already be pushed; a diff raises it once the comment saying why
     is posted.
     Like a failed validation, it says nothing about relcoord.
+    """
+
+
+class CommitNotOnDefaultBranchError(ChangeProcessingError):
+    """Raised when a change asks to deploy a commit its default branch does not have.
+
+    A change deploys only what has been merged, so a commit that is not the
+    default branch's tip or one of its ancestors is refused before anything is
+    checked out or generated from it. It says nothing about relcoord, so it is
+    reported without a stack trace.
     """
 
 
@@ -1563,6 +1588,26 @@ class DiffCommentProcessor:
                 namespace=namespace,
                 targets=declares_targets,
             )
+            with span("use default branch plugins"):
+                default_branch_plugins = _use_default_branch_plugins(
+                    repo, source_checkout, deploy_config
+                )
+            if default_branch_plugins is not None:
+                logger.info(
+                    "diff step 3/6: %s changes %s; generating with the default "
+                    "branch's at %s instead",
+                    commit,
+                    default_branch_plugins.directory,
+                    default_branch_plugins.commit,
+                )
+                report(
+                    "default-branch-plugins",
+                    f"{default_branch_plugins.directory}/ differs from the default "
+                    "branch; generating with the default branch's at "
+                    f"{short_commit(default_branch_plugins.commit)}",
+                    directory=default_branch_plugins.directory,
+                    commit=default_branch_plugins.commit,
+                )
             with span("fetch system plugins"):
                 plugins = _system_plugins(
                     self.system_repository,
@@ -1621,6 +1666,7 @@ class DiffCommentProcessor:
                 _diff_sections(repository_diffs),
                 full_diff_reference=FULL_DIFF_REFERENCE,
                 marker=marker,
+                notice=_default_branch_plugins_notice(default_branch_plugins),
                 validation="\n\n".join(
                     part
                     for part in (
@@ -3144,6 +3190,13 @@ def _run_deployment_detection(
 def _checkout_commit(
     source: str, commit: str, target: Path, idcat: IdcatSettings | None
 ) -> None:
+    """Check out ``commit`` of ``source`` for a change, if it has been merged.
+
+    A change deploys what it checks out, so only the default branch's tip or one
+    of its ancestors is checked out. Anything else, including a commit only a
+    pull request or another branch has, raises
+    :class:`CommitNotOnDefaultBranchError` before any of it is written out.
+    """
     _clone_repository(
         source,
         target,
@@ -3151,7 +3204,159 @@ def _checkout_commit(
         purpose=f"checking out source repo {source}",
         no_checkout=True,
     )
-    _dulwich_checkout(target, commit)
+    _dulwich_checkout(target, _default_branch_commit(source, commit, target))
+
+
+def _default_branch_commit(source: str, commit: str, checkout: Path) -> str:
+    """Resolve ``commit`` in ``checkout``, refusing one off its default branch."""
+    repo = Repo(checkout)
+    try:
+        tip = _default_branch_tip(repo, source)
+        try:
+            resolved = parse_commit(repo, commit).id
+        except (KeyError, ValueError, AmbiguousShortId) as exc:
+            raise CommitNotOnDefaultBranchError(
+                f"{commit} is not a commit of {source}'s default branch: "
+                "a change deploys only merged commits"
+            ) from exc
+        if not _is_ancestor(repo, resolved, tip):
+            raise CommitNotOnDefaultBranchError(
+                f"commit {resolved.decode('ascii')} is not on {source}'s default "
+                "branch: a change deploys only merged commits"
+            )
+        return resolved.decode("ascii")
+    finally:
+        repo.close()
+
+
+def _default_branch_tip(repo: Repo, source: str) -> ObjectID:
+    """The commit the clone's remote default branch pointed at when cloned."""
+    try:
+        return ObjectID(repo.refs[DEFAULT_BRANCH_REF])
+    except KeyError as exc:
+        raise ChangeProcessingError(
+            f"the clone of {source} does not say which branch is its default"
+        ) from exc
+
+
+def _is_ancestor(repo: Repo, ancestor: ObjectID, descendant: ObjectID) -> bool:
+    """Whether ``ancestor`` is ``descendant`` or reachable from it by parents.
+
+    A plain breadth-first walk of the history, nearest commits first, rather
+    than dulwich's merge-base search, which prunes on commit timestamps: those
+    are whatever a commit's author wrote, so they must not decide this.
+    """
+    seen: set[ObjectID] = set()
+    pending: deque[ObjectID] = deque([descendant])
+    while pending:
+        current = pending.popleft()
+        if current == ancestor:
+            return True
+        if current in seen:
+            continue
+        seen.add(current)
+        obj = repo.object_store[current]
+        if not isinstance(obj, Commit):
+            raise ChangeProcessingError(f"{current.decode('ascii')} is not a commit")
+        pending.extend(ObjectID(parent) for parent in obj.parents)
+    return False
+
+
+@dataclass(frozen=True)
+class DefaultBranchPlugins:
+    """A diff's plugins directory, replaced with the default branch's."""
+
+    directory: str
+    """The plugins directory, relative to the config repository's root."""
+    commit: str
+    """The default branch commit the plugins were taken from."""
+
+
+def _use_default_branch_plugins(
+    source: str, checkout: Path, deploy_config: Path
+) -> DefaultBranchPlugins | None:
+    """Generate a diff with the default branch's plugins rather than its own.
+
+    manifest-builder imports a config directory's ``plugins`` into relcoord's
+    process, and a diff renders a commit that has not been merged. So the
+    commit's ``plugins`` directory beside ``deploy_config`` is replaced with the
+    default branch's (removed where the default branch has none), committed on
+    top of the checkout so that it stays clean for manifest-builder.
+    Everything else the commit changes is still generated as it stands.
+
+    Returns what was replaced, or None where the commit leaves the plugins as
+    the default branch has them and the checkout is left alone.
+    """
+    try:
+        relative = deploy_config.resolve().relative_to(checkout.resolve())
+    except ValueError as exc:
+        raise DeployConfigError(
+            f"the config directory of {source} resolves outside its checkout"
+        ) from exc
+    directory = (relative / PLUGINS_DIRECTORY).as_posix()
+    path = directory.encode("utf-8")
+    repo = Repo(checkout)
+    try:
+        tip = _default_branch_tip(repo, source)
+        head = ObjectID(repo.head())
+        head_tree = _commit_tree(repo, head)
+        wanted = _tree_entry(repo, _commit_tree(repo, tip), path)
+        if wanted == _tree_entry(repo, head_tree, path):
+            return None
+        tree = commit_tree_changes(
+            repo.object_store,
+            head_tree,
+            [(path, None, None) if wanted is None else (path, *wanted)],
+        )
+        pinned = Commit()
+        pinned.tree = tree
+        pinned.parents = [head]
+        pinned.author = pinned.committer = PLUGINS_COMMIT_IDENTITY
+        pinned.author_time = pinned.commit_time = int(time.time())
+        pinned.author_timezone = pinned.commit_timezone = 0
+        pinned.message = (
+            f"Use {directory}/ from the default branch at {tip.decode('ascii')}\n"
+        ).encode()
+        repo.object_store.add_object(pinned)
+    finally:
+        repo.close()
+    # Whatever the commit put there goes first: checking out writes nothing
+    # through a symlink, so one in its place would stop the checkout rather
+    # than be replaced.
+    _remove_path(checkout / directory)
+    _dulwich_checkout(checkout, pinned.id.decode("ascii"))
+    return DefaultBranchPlugins(directory=directory, commit=tip.decode("ascii"))
+
+
+def _remove_path(path: Path) -> None:
+    """Remove ``path`` from the working tree, whether a directory, file or link."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _tree_entry(repo: Repo, tree: ObjectID, path: bytes) -> tuple[int, ObjectID] | None:
+    """The mode and object at ``path`` in ``tree``, None where there is none."""
+    try:
+        mode, sha = tree_lookup_path(repo.object_store.__getitem__, tree, path)
+    except KeyError, NotTreeError:
+        return None
+    return mode, ObjectID(sha)
+
+
+def _default_branch_plugins_notice(plugins: DefaultBranchPlugins | None) -> str:
+    """What a diff comment says when it was generated with the default branch's plugins."""
+    if plugins is None:
+        return ""
+    return (
+        f"> [!NOTE]\n"
+        f"> This pull request changes `{plugins.directory}/`. Diffs are generated "
+        f"with the plugins on the default branch (`{short_commit(plugins.commit)}`), "
+        "so this diff does not include what the changed plugins generate. Review "
+        "the plugin change itself: its effect on the manifests is first generated "
+        "when it merges."
+    )
 
 
 def _checkout_rebased_commit(

@@ -891,3 +891,42 @@ def test_validation_summary_appears_even_where_nothing_changed() -> None:
 
     assert "no verdict: connection refused" in body
     assert NO_CHANGES_MESSAGE in body
+
+
+def test_a_notice_opens_the_comment_after_its_marker() -> None:
+    body = build_comment_body(
+        [
+            DiffSection(
+                heading=None, diff=ManifestDiff(stat="a.yaml | 1 +\n", diff="+a")
+            )
+        ],
+        full_diff_reference="returned in the response",
+        marker="<!-- relcoord:manifest-diff -->",
+        notice="> [!NOTE]\n> generated with the default branch's plugins",
+        validation=render_validation_summary(
+            [
+                OutputValidation(
+                    output="dev",
+                    validation=Validation(passed=True, digest="sha256:good"),
+                )
+            ]
+        ),
+    ).body
+
+    assert body.startswith("<!-- relcoord:manifest-diff -->\n\n> [!NOTE]")
+    assert body.index("default branch's plugins") < body.index("Manifest validation")
+
+
+def test_the_diff_gets_a_heading_below_a_notice() -> None:
+    body = build_comment_body(
+        [
+            DiffSection(
+                heading=None, diff=ManifestDiff(stat="a.yaml | 1 +\n", diff="+a")
+            )
+        ],
+        full_diff_reference="returned in the response",
+        notice="> [!NOTE]\n> generated with the default branch's plugins",
+    ).body
+
+    assert body.index("default branch's plugins") < body.index("### Manifest diff")
+    assert body.index("### Manifest diff") < body.index("a.yaml | 1 +")

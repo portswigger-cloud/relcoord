@@ -19,6 +19,7 @@ from starlette.testclient import TestClient
 
 from relcoord.app import BearerTokenValidator, NoopChangeProcessor, create_app
 from relcoord.auth import (
+    ENDPOINTS,
     SIGNING_KEY_CACHE_TTL_SECONDS,
     AuthError,
     RoleConfig,
@@ -88,6 +89,7 @@ def _role(
     allow_system: bool = False,
     outputs: tuple[str, ...] = (),
     namespace: str | None = None,
+    endpoints: tuple[str, ...] | None = None,
 ) -> RoleConfig:
     return RoleConfig(
         name=name,
@@ -98,6 +100,7 @@ def _role(
         allow_system=allow_system,
         outputs=outputs,
         namespace=namespace,
+        endpoints=endpoints,
     )
 
 
@@ -641,3 +644,243 @@ def test_role_config_rejects_an_invalid_namespace(namespace: str) -> None:
 def test_role_config_rejects_a_reserved_namespace(namespace: str) -> None:
     with pytest.raises(ValueError, match="reserved by manifest-builder"):
         RoleConfig.from_mapping(_role_mapping(namespace=namespace))
+
+
+# Roles are scoped to the endpoints they may call
+
+
+def test_role_config_parses_allowed_endpoints() -> None:
+    role = RoleConfig.from_mapping(
+        _role_mapping(**{"allowed-endpoints": ["diffcomment", "image-versions"]})
+    )
+
+    assert role.endpoints == ("diffcomment", "image-versions")
+
+
+def test_role_config_parses_allowed_endpoints_with_an_underscore() -> None:
+    role = RoleConfig.from_mapping(_role_mapping(allowed_endpoints=["change"]))
+
+    assert role.endpoints == ("change",)
+
+
+def test_role_config_without_allowed_endpoints_may_call_every_one_but_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="relcoord.auth"):
+        role = RoleConfig.from_mapping(_role_mapping())
+
+    assert role.endpoints is None
+    assert "role 'x' sets no allowed-endpoints" in caplog.text
+    assert "deprecated" in caplog.text
+
+
+def test_role_config_with_allowed_endpoints_does_not_warn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="relcoord.auth"):
+        RoleConfig.from_mapping(_role_mapping(**{"allowed-endpoints": ["change"]}))
+
+    assert "allowed-endpoints" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("value", "error", "message"),
+    [
+        (["v1/change"], ValueError, "unknown endpoint 'v1/change'"),
+        (["changes"], ValueError, "unknown endpoint 'changes'"),
+        ([], ValueError, "must name at least one endpoint"),
+        (["change", "change"], ValueError, "names endpoint 'change' twice"),
+        ([""], ValueError, "must be non-empty strings"),
+        ([1], ValueError, "must be non-empty strings"),
+        ("change", TypeError, "must be an array of strings"),
+    ],
+)
+def test_role_config_rejects_bad_allowed_endpoints(
+    value: object, error: type[Exception], message: str
+) -> None:
+    with pytest.raises(error, match=message):
+        RoleConfig.from_mapping(_role_mapping(**{"allowed-endpoints": value}))
+
+
+def test_validator_exposes_endpoints_from_role(
+    private_pem: str, signing_key: PyJWK
+) -> None:
+    validator = _make_validator([_role(endpoints=("diffcomment",))], signing_key)
+
+    claims = validator.validate(_make_token(private_pem))
+
+    assert claims.endpoints == ("diffcomment",)
+    assert claims.allows_endpoint("diffcomment")
+    assert not claims.allows_endpoint("change")
+
+
+def test_validator_lets_a_role_without_endpoints_call_every_one(
+    private_pem: str, signing_key: PyJWK
+) -> None:
+    validator = _make_validator([_role()], signing_key)
+
+    claims = validator.validate(_make_token(private_pem))
+
+    assert claims.endpoints is None
+    assert all(claims.allows_endpoint(endpoint) for endpoint in ENDPOINTS)
+
+
+PULL_REQUEST_CLAIMS = {
+    "repository": "acme/system",
+    "sub": "repo:acme/system:pull_request",
+}
+
+
+def _pull_request_client(
+    signing_key: PyJWK, *, endpoints: tuple[str, ...] | None
+) -> TestClient:
+    """An app whose only role is a pull request's, as system's PR workflows use."""
+    role = _role(
+        name="system-pr",
+        claims=PULL_REQUEST_CLAIMS,
+        allow_system=True,
+        endpoints=endpoints,
+    )
+    return TestClient(
+        create_app(
+            InMemoryImageInfoStore(),
+            change_processor=NoopChangeProcessor(),
+            token_validator=BearerTokenValidator(_make_validator([role], signing_key)),
+        )
+    )
+
+
+def _pull_request_token(private_pem: str, *, ref: str = "refs/pull/7/merge") -> str:
+    return _make_token(
+        private_pem,
+        subject=PULL_REQUEST_CLAIMS["sub"],
+        extra={"repository": PULL_REQUEST_CLAIMS["repository"], "ref": ref},
+    )
+
+
+def test_a_diff_only_role_may_not_request_a_change(
+    private_pem: str, signing_key: PyJWK
+) -> None:
+    client = _pull_request_client(signing_key, endpoints=("diffcomment",))
+
+    response = client.post(
+        "/v1/change",
+        json={"config_repo": "acme/system", "commit": "abc123", "system": True},
+        headers={"Authorization": f"Bearer {_pull_request_token(private_pem)}"},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"] == "endpoint_not_allowed"
+    assert "/v1/change" in response.json()["message"]
+
+
+def test_a_diff_only_role_may_not_register_an_image_version(
+    private_pem: str, signing_key: PyJWK
+) -> None:
+    client = _pull_request_client(signing_key, endpoints=("diffcomment",))
+
+    response = client.post(
+        "/v1/image-versions",
+        json={"image": "registry.example.com/team/api", "version": "1.2.3"},
+        headers={"Authorization": f"Bearer {_pull_request_token(private_pem)}"},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"] == "endpoint_not_allowed"
+
+
+def test_a_diff_only_role_may_request_a_diff(
+    private_pem: str, signing_key: PyJWK
+) -> None:
+    client = _pull_request_client(signing_key, endpoints=("diffcomment",))
+
+    response = client.post(
+        "/v1/diffcomment",
+        json={"config_repo": "acme/system", "commit": "abc123", "system": True},
+        headers={"Authorization": f"Bearer {_pull_request_token(private_pem)}"},
+    )
+
+    # Past authentication and authorisation: this app configures no diff processor.
+    assert response.status_code == 501
+    assert response.json()["error"] == "diffcomment_unavailable"
+
+
+def test_a_change_from_a_token_for_a_pull_request_ref_is_refused(
+    private_pem: str, signing_key: PyJWK
+) -> None:
+    # A role without allowed-endpoints still may not deploy from a pull request.
+    client = _pull_request_client(signing_key, endpoints=None)
+
+    response = client.post(
+        "/v1/change",
+        json={"config_repo": "acme/system", "commit": "abc123", "system": True},
+        headers={"Authorization": f"Bearer {_pull_request_token(private_pem)}"},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"] == "ref_not_allowed"
+    assert "refs/pull/7/merge" in response.json()["message"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "status"),
+    [
+        ({"ref": "refs/heads/main"}, 202),
+        ({}, 202),
+        ({"ref": "refs/heads/feature"}, 403),
+        ({"ref": "refs/tags/v1.0.0"}, 403),
+    ],
+)
+def test_a_change_needs_a_token_for_main_where_the_token_names_a_ref(
+    private_pem: str, signing_key: PyJWK, extra: dict[str, object], status: int
+) -> None:
+    validator = _make_validator([_role(endpoints=("change",))], signing_key)
+    client = TestClient(
+        create_app(
+            InMemoryImageInfoStore(),
+            change_processor=NoopChangeProcessor(),
+            token_validator=BearerTokenValidator(validator),
+        )
+    )
+
+    response = client.post(
+        "/v1/change",
+        json={"config_repo": "acme/api", "commit": "abc123"},
+        headers={"Authorization": f"Bearer {_make_token(private_pem, extra=extra)}"},
+    )
+
+    assert response.status_code == status
+
+
+def test_a_role_without_allowed_endpoints_may_still_call_every_endpoint(
+    private_pem: str, signing_key: PyJWK
+) -> None:
+    validator = _make_validator([_role()], signing_key)
+    client = TestClient(
+        create_app(
+            InMemoryImageInfoStore(),
+            change_processor=NoopChangeProcessor(),
+            token_validator=BearerTokenValidator(validator),
+        )
+    )
+    headers = {"Authorization": f"Bearer {_make_token(private_pem)}"}
+
+    change = client.post(
+        "/v1/change", json={"config_repo": "acme/api", "commit": "abc"}, headers=headers
+    )
+    image = client.post(
+        "/v1/image-versions",
+        json={"image": "registry.example.com/team/api", "version": "1.2.3"},
+        headers=headers,
+    )
+    diff = client.post(
+        "/v1/diffcomment",
+        json={"config_repo": "acme/api", "commit": "abc"},
+        headers=headers,
+    )
+
+    assert (change.status_code, image.status_code, diff.status_code) == (
+        202,
+        201,
+        501,
+    )

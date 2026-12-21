@@ -41,6 +41,17 @@ NAMESPACE_PATTERN = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 # owners directory, and system's owner file, which generating a namespace named
 # system would replace.
 RESERVED_NAMESPACES = frozenset({"owners", "system"})
+# The authenticated endpoints, by the names a role's allowed-endpoints uses:
+# /v1/image-versions, /v1/change and /v1/diffcomment. The read endpoints are not
+# authenticated and need no name.
+ENDPOINT_IMAGE_VERSIONS = "image-versions"
+ENDPOINT_CHANGE = "change"
+ENDPOINT_DIFFCOMMENT = "diffcomment"
+ENDPOINTS: tuple[str, ...] = (
+    ENDPOINT_IMAGE_VERSIONS,
+    ENDPOINT_CHANGE,
+    ENDPOINT_DIFFCOMMENT,
+)
 PUBLIC_KEY_ALGORITHMS: tuple[str, ...] = tuple(
     name
     for name, algorithm in algorithms.get_default_algorithms().items()
@@ -66,6 +77,8 @@ class RoleConfig:
     """Outputs a change from this role may deploy to, empty for every output."""
     namespace: str | None = None
     """Namespace a change from this role generates into, None for its repository's name."""
+    endpoints: tuple[str, ...] | None = None
+    """Authenticated endpoints this role may call, None for every one (deprecated)."""
 
     @classmethod
     def from_mapping(cls, data: dict[str, Any]) -> RoleConfig:
@@ -80,6 +93,15 @@ class RoleConfig:
         )
         outputs = _role_outputs(data, context=f"role '{name}'")
         namespace = _role_namespace(data, context=f"role '{name}'")
+        endpoints = _role_endpoints(data, context=f"role '{name}'")
+        if endpoints is None:
+            logger.warning(
+                "role '%s' sets no allowed-endpoints, so it may call every "
+                "authenticated endpoint (%s). This is deprecated: list the "
+                "endpoints the role needs in allowed-endpoints.",
+                name,
+                ", ".join(ENDPOINTS),
+            )
 
         raw_claims = data.get("claims", {})
         if not isinstance(raw_claims, dict):
@@ -102,6 +124,7 @@ class RoleConfig:
             allow_system=allow_system,
             outputs=outputs,
             namespace=namespace,
+            endpoints=endpoints,
         )
 
 
@@ -114,6 +137,12 @@ class ValidatedClaims:
     """Outputs a change from this role may deploy to, empty for every output."""
     namespace: str | None = None
     """Namespace a change from this role generates into, None for its repository's name."""
+    endpoints: tuple[str, ...] | None = None
+    """Authenticated endpoints this role may call, None for every one (deprecated)."""
+
+    def allows_endpoint(self, endpoint: str) -> bool:
+        """Whether this role may call ``endpoint``, one of :data:`ENDPOINTS`."""
+        return self.endpoints is None or endpoint in self.endpoints
 
     @property
     def subject(self) -> str:
@@ -251,6 +280,7 @@ class TokenValidator:
                 allow_system=role.allow_system,
                 outputs=role.outputs,
                 namespace=role.namespace,
+                endpoints=role.endpoints,
             )
         raise AuthError(
             f"token did not validate against any configured role: {last_error}"
@@ -501,6 +531,42 @@ def _role_outputs(data: dict[str, Any], *, context: str) -> tuple[str, ...]:
         raise ValueError(
             f"{context} outputs must name at least one output; leave it out for "
             "every configured output"
+        )
+    return tuple(names)
+
+
+def _role_endpoints(data: dict[str, Any], *, context: str) -> tuple[str, ...] | None:
+    """Parse ``allowed-endpoints``, the authenticated endpoints a role may call.
+
+    A role that leaves it out may call every one, as every role could before
+    this existed; that is kept for compatibility and logged as deprecated. A
+    name that is not an endpoint is a startup error rather than a role that
+    quietly lost access, and so is an empty list: a role allowed to call
+    nothing is better left out.
+    """
+    value = data.get("allowed-endpoints")
+    if value is None:
+        value = data.get("allowed_endpoints")
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise TypeError(f"{context} allowed-endpoints must be an array of strings")
+    names: list[str] = []
+    for entry in value:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError(f"{context} allowed-endpoints must be non-empty strings")
+        if entry not in ENDPOINTS:
+            raise ValueError(
+                f"{context} allowed-endpoints names unknown endpoint {entry!r}; "
+                f"known endpoints are {', '.join(ENDPOINTS)}"
+            )
+        if entry in names:
+            raise ValueError(f"{context} names endpoint '{entry}' twice")
+        names.append(entry)
+    if not names:
+        raise ValueError(
+            f"{context} allowed-endpoints must name at least one endpoint; leave "
+            "the role out if it should call none"
         )
     return tuple(names)
 

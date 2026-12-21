@@ -740,6 +740,7 @@ def build_comment_body(
     full_diff_reference: str,
     marker: str | None = None,
     validation: str = "",
+    notice: str = "",
 ) -> CommentBody:
     """Render the comment for one or more manifests repository diffs.
 
@@ -754,17 +755,23 @@ def build_comment_body(
     diff, and its findings stay collapsed so they cost a reader who only wants
     the diff one line.
 
+    ``notice`` is something a reader must know before trusting the diff, such
+    as it having been generated with plugins other than the commit's own. It
+    comes first of all.
+
     The diff gets a heading of its own beneath it, so the two do not run
     together. Not when there is nothing above it to separate it from, and not
     when the sections carry their own repository headings, which separate them
     already.
     """
     preamble = [marker, ""] if marker is not None else []
+    if notice:
+        preamble.extend([notice, ""])
     if validation:
         preamble.extend([validation, ""])
     metadata = [f"manifest-builder version: `{MANIFEST_BUILDER_VERSION}`"]
     rendered = [_render_section(section, full_diff_reference) for section in sections]
-    if validation and all(section.heading is None for section in sections):
+    if (notice or validation) and all(section.heading is None for section in sections):
         preamble.extend([f"### {DIFF_HEADING}", ""])
     if all(section.empty for section in rendered):
         return CommentBody(
