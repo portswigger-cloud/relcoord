@@ -24,11 +24,12 @@ dependencies = [
   "pyjwt[crypto]",
   "pyyaml",
   "starlette",
-  "surrealdb",
+  "surrealdb>=3.0.0",
 ]
 
 [dependency-groups]
 dev = [
+  "surrealdb[embedded]>=3.0.0",
   "httpx",
   "pytest",
   "ty",

@@ -154,7 +154,7 @@ class SurrealImageInfoStore(ImageInfoStore):
                 };
                 """,
                 {"image": image, "version": version, "timestamp": timestamp_iso},
-            )
+            ).first()
         except surrealdb.SurrealError as exc:
             if _is_duplicate_image_version_error(exc):
                 existing = await self._fetch_by_image_and_version(image, version)
@@ -192,7 +192,7 @@ class SurrealImageInfoStore(ImageInfoStore):
             LIMIT 1;
             """,
             {"image": image},
-        )
+        ).first()
         record = _first_record_or_none(result)
         if record is None:
             return None
@@ -220,7 +220,7 @@ class SurrealImageInfoStore(ImageInfoStore):
             LIMIT 1;
             """,
             {"image": image, "version": version},
-        )
+        ).first()
         return _first_record_or_none(result)
 
     async def _fetch_by_image_and_timestamp(
@@ -233,7 +233,7 @@ class SurrealImageInfoStore(ImageInfoStore):
             LIMIT 1;
             """,
             {"image": image, "timestamp": _timestamp_param(timestamp)},
-        )
+        ).first()
         return _first_record_or_none(result)
 
     def _start_token_renewal(
